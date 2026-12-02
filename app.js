@@ -101,38 +101,38 @@ function log(msg) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-async function init() {
-  try {
-    statusEl.textContent = t("statusDownloading");
-    pyodide = await loadPyodide();
+const worker = new Worker("worker.js?v10");
+let pendente = null; // {resolve, reject} da execucao em andamento
 
-    statusEl.textContent = t("statusInstalling");
-    await pyodide.loadPackage("micropip");
-    await pyodide.runPythonAsync(`
-import micropip
-await micropip.install("Unidecode")
-`);
-
-    statusEl.textContent = t("statusLoadingRules");
-    // baixa o script de formatacao e a referencia, grava no FS virtual do Pyodide
-    const [scriptTxt, refTxt] = await Promise.all([
-      fetch("formatar_dmr.py?v9").then(r => r.text()),
-      fetch("ref/regioes_ref.csv?v9").then(r => r.text()),
-    ]);
-
-    // cria a estrutura de pastas que o script espera: ./ref/regioes_ref.csv
-    pyodide.FS.mkdirTree("/app/ref");
-    pyodide.FS.writeFile("/app/formatar_dmr.py", scriptTxt);
-    pyodide.FS.writeFile("/app/ref/regioes_ref.csv", refTxt);
-
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === "stage") {
+    const k = { downloading: "statusDownloading", installing: "statusInstalling", rules: "statusLoadingRules" }[m.stage];
+    if (k) statusEl.textContent = t(k);
+  } else if (m.type === "ready") {
     scriptReady = true;
     statusEl.innerHTML = t("statusReady");
     log(t("logReady"));
     atualizaBotao();
-  } catch (e) {
-    statusEl.textContent = t("errInit") + e;
-    log("ERRO init: " + e);
+  } else if (m.type === "done") {
+    if (pendente) pendente.resolve(m.saida);
+  } else if (m.type === "error") {
+    if (m.where === "init") {
+      statusEl.textContent = t("errInit") + m.message;
+      log("ERRO init: " + m.message);
+    } else if (pendente) {
+      pendente.reject(new Error(m.message));
+    }
   }
+};
+worker.onerror = (e) => {
+  statusEl.textContent = t("errInit") + (e.message || e);
+  log("ERRO worker: " + (e.message || e));
+};
+
+function init() {
+  statusEl.textContent = t("statusDownloading");
+  worker.postMessage({ type: "init" });
 }
 
 function atualizaBotao() {
@@ -158,24 +158,22 @@ btn.addEventListener("click", async () => {
   log(t("logReading"));
   try {
     const file = fileEl.files[0];
-    const texto = await file.text();
-
-    // grava a base no FS virtual
-    pyodide.FS.writeFile("/app/entrada.csv", texto);
-
     log(t("logProcessing"));
     // idioma unificado: a mesma selecao da interface controla a saida do arquivo
-    const idioma = currentLang;
-    pyodide.globals.set("_idioma_sel", idioma);
-    // roda o formatar_dmr.py como: python formatar_dmr.py entrada.csv saida.csv <idioma>
-    await pyodide.runPythonAsync(`
-import os, sys, runpy
-os.chdir("/app")
-sys.argv = ["formatar_dmr.py", "/app/entrada.csv", "/app/saida.csv", _idioma_sel]
-runpy.run_path("/app/formatar_dmr.py", run_name="__main__")
-`);
-
-    const saida = pyodide.FS.readFile("/app/saida.csv", { encoding: "utf8" });
+    const inicio = Date.now();
+    const timer = setInterval(() => {
+      statusEl.textContent = t("btnProcessing") + " " + Math.round((Date.now() - inicio) / 1000) + "s";
+    }, 500);
+    let saida;
+    try {
+      saida = await new Promise((resolve, reject) => {
+        pendente = { resolve, reject };
+        worker.postMessage({ type: "run", file: file, idioma: currentLang });
+      });
+    } finally {
+      clearInterval(timer);
+      pendente = null;
+    }
     const nLinhas = saida.split("\n").filter(l => l.trim()).length - 1;
     log(t("logDone")(nLinhas));
 
